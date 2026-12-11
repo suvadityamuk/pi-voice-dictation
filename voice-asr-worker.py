@@ -8,10 +8,16 @@ lines on stdin. Protocol per request:
 Errors never kill the process; a bad request gets an error response.
 """
 import json
+import os
 import sys
+import tempfile
 
 from mlx_audio.stt.generate import generate_transcription
 from mlx_audio.stt.utils import load_model
+
+# mlx_audio always writes a transcript file next to the output; pin it to a
+# temp path so it never pollutes the directory pi was launched from.
+SCRATCH_OUTPUT = os.path.join(tempfile.gettempdir(), "pi-voice-transcript.txt")
 
 
 def main() -> None:
@@ -37,11 +43,20 @@ def main() -> None:
             kwargs = {}
             if language:
                 kwargs["language"] = language
-            result = generate_transcription(model=model, audio=audio, **kwargs)
-            text = getattr(result, "text", None) or (
-                result.get("text", "") if isinstance(result, dict) else str(result)
+            result = generate_transcription(
+                model=model, audio=audio, output_path=SCRATCH_OUTPUT, **kwargs
             )
-            print(json.dumps({"ok": True, "text": text.strip()}), flush=True)
+            # Only take the text field itself. An empty transcript must stay
+            # empty — never fall back to str(result), whose repr dumps the
+            # whole STTOutput debug payload (tokens, timings, segments) as if
+            # it were spoken text.
+            if isinstance(result, dict):
+                text = result.get("text") or ""
+            elif hasattr(result, "text"):
+                text = result.text or ""
+            else:
+                text = ""
+            print(json.dumps({"ok": True, "text": str(text).strip()}), flush=True)
         except Exception as exc:  # noqa: BLE001
             print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
 

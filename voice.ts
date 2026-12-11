@@ -102,6 +102,8 @@ let workerBuf = "";
 let server: http.Server | null = null;
 let serverToken = loadToken();
 let serverBusy = false;
+/** Rolling tail of worker stderr, kept only to enrich failure messages. */
+let workerStderrTail = "";
 
 // ---------------------------------------------------------------------------
 // Worker (persistent python process, model stays warm)
@@ -126,8 +128,9 @@ function startWorker(): ChildProcess {
 		}
 	});
 	proc.stderr!.on("data", (chunk: Buffer) => {
-		const text = chunk.toString().trim();
-		if (text) console.error("[voice] worker stderr:", text);
+		// Swallowed: mlx_audio logs model-loading noise here. Keep a short tail
+		// so failures can say WHY, but never print unprompted.
+		workerStderrTail = (workerStderrTail + chunk.toString()).slice(-600);
 	});
 	proc.on("exit", () => {
 		workerProc = null;
@@ -148,6 +151,7 @@ function transcribe(path: string, timeoutMs = 60_000): Promise<string> {
 		const worker = ensureWorker();
 		if (workerBusy) return reject(new Error("Transcription already in progress"));
 		workerBusy = true;
+		workerStderrTail = "";
 
 		const timer = setTimeout(() => cleanup(new Error("Transcription timed out")), timeoutMs);
 
@@ -171,7 +175,11 @@ function transcribe(path: string, timeoutMs = 60_000): Promise<string> {
 		};
 		const onErr = (err: Error) => cleanup(err);
 		const onExit = () => {
-			if (workerBusy) cleanup(new Error("Worker process exited unexpectedly"));
+			if (workerBusy) {
+				cleanup(new Error(
+					`Worker process exited unexpectedly${workerStderrTail.trim() ? `: …${workerStderrTail.trim().slice(-300)}` : ""}`,
+				));
+			}
 		};
 
 		function cleanup(err: Error | null, msg?: { ok?: boolean; text?: string; error?: string }) {
@@ -455,7 +463,7 @@ function startWebServer(pi: ExtensionAPI, ui: VoiceUi): void {
 						ff.on("error", reject);
 					});
 					const text = await transcribe(wavPath);
-					const action = applyTranscript(pi, ui, text);
+					const action = text.trim() ? applyTranscript(pi, ui, text) : "";
 					reply({ text, action });
 				} catch (err) {
 					reply({ error: (err as Error).message });
@@ -519,14 +527,16 @@ export default function voiceDictation(pi: ExtensionAPI) {
 		}
 
 		if (!transcript.trim()) {
+			// Silence: heard nothing usable, so change nothing and say nothing.
 			ctx.ui.setStatus("voice");
-			ctx.ui.notify("Heard nothing — try speaking a bit louder.", "warning");
 			return;
 		}
 
 		ctx.ui.setStatus("voice");
 		const outcome = applyTranscript(pi, ctx.ui, transcript);
-		if (outcome !== "sent") ctx.ui.notify(`voice: ${outcome}`, "info");
+		// Quiet by default: the transcript itself is the feedback. Only surface
+		// invisible actions (thinking-level changes) as a notification.
+		if (outcome.startsWith("thinking level")) ctx.ui.notify(`voice: ${outcome}`, "info");
 	}
 
 	pi.registerShortcut("ctrl+shift+r", {
